@@ -11,13 +11,11 @@ permissions:
   pages: write
   id-token: write
 
-concurrency:
-  group: pages
-  cancel-in-progress: true
-
 jobs:
   build:
     runs-on: ubuntu-24.04
+    outputs:
+      skip: ${{ steps.render.outputs.skip }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -35,18 +33,52 @@ jobs:
           path: .clips
           key: mixkit-clips-v1
       - name: Render
+        id: render
         run: python render.py site
       - name: Drop frames
+        if: steps.render.outputs.skip != 'true'
         run: rm -f site/overlay.html
-      - uses: actions/upload-pages-artifact@v3
+      - if: steps.render.outputs.skip != 'true'
+        uses: actions/upload-pages-artifact@v3
         with:
           path: site
   deploy:
     needs: build
+    if: needs.build.outputs.skip != 'true'
     runs-on: ubuntu-24.04
+    concurrency:
+      group: pages
+      cancel-in-progress: false
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
         uses: actions/deploy-pages@v4
+  # Расписание GitHub теряет запуски (19–20 декабря 2026 — перерывы до 5 часов),
+  # поэтому каждая сборка сама заказывает следующую на ближайшие :13 или :43.
+  # Ручной запуск от GITHUB_TOKEN GitHub не выбрасывает. Расписание остаётся запасным:
+  # если цепочка оборвётся, первый же запуск по нему её продолжит. Чтобы цепочки
+  # не множились, заказывает только самый новый из идущих запусков.
+  next:
+    needs: deploy
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Wait till next :13 or :43
+        run: |
+          m=$(date -u +%-M); s=$(date -u +%-S)
+          if [ "$m" -lt 13 ]; then t=13; elif [ "$m" -lt 43 ]; then t=43; else t=73; fi
+          sleep $(( (t - m) * 60 - s ))
+      - name: Start next build
+        run: |
+          newer=$(gh run list --repo "$REPO" --workflow build.yml --status in_progress --json databaseId \
+            --jq '[.[] | select(.databaseId > ${{ github.run_id }})] | length')
+          queued=$(gh run list --repo "$REPO" --workflow build.yml --status queued --json databaseId --jq 'length')
+          if [ "$newer" -gt 0 ] || [ "$queued" -gt 0 ]; then echo "следующую сборку закажет более новый запуск"; exit 0; fi
+          gh workflow run build.yml --repo "$REPO" --ref main
